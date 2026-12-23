@@ -47,7 +47,7 @@ input::placeholder{color:#6d6749}
 .invite button{flex:1}
 .bar{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:22px}
 .bar button{min-height:64px;font-size:19px}
-#mute[aria-pressed=true]{background:var(--ink);color:var(--page)}
+#mute[aria-pressed=true],#speaker[aria-pressed=true]{background:var(--ink);color:var(--page)}
 #micHelp{background:var(--paper);border-left:6px solid var(--red);padding:12px 14px;margin:14px 0 0;max-width:none}
 #status{min-height:1.45em;margin:14px 0 0;font-weight:700}
 footer{padding-block:16px calc(18px + env(safe-area-inset-bottom));font-size:15px;color:var(--soft)}
@@ -74,7 +74,7 @@ footer p{margin:0;max-width:62ch}
       <div class="row"><button id="copy">Copy link</button><button id="share" hidden>Share link</button></div></div>
     <div class="bar"><button id="mute" aria-pressed="false">Mute</button><button class="end" id="leave">Hang up</button></div>
     <p id="micHelp" hidden>Nothing has come through your microphone yet. Say something. If this stays, check that it isn't switched off or muted, that a headset isn't taking over, and that no other app is using it.</p>
-    <div class="row" style="margin-top:10px"><button id="testSound" style="flex:1">Test my speaker</button></div>
+    <div class="row" style="margin-top:10px"><button id="speaker" aria-pressed="false" style="flex:1" hidden>Speaker</button><button id="testSound" style="flex:1">Test sound</button></div>
     <button class="go" id="hear" hidden style="margin-top:10px">Tap to hear the call</button>
     <p id="status" role="status"></p>
   </section>
@@ -124,6 +124,7 @@ async function begin(code) {
   const s = S = { code, name: cleanName($("name").value), people: new Map(), pending: new Map(), gone: new Set(), muted: false, peer: null, lobby: null, stream: null, syncing: false, since: 0, fails: 0 };
   busy(true);
   try {
+    s.speaker = false; sessionRoute(false);
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
     audioCtx.resume();
     s.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
@@ -133,14 +134,14 @@ async function begin(code) {
       : e.name === "NotReadableError" ? "Another app is using your microphone. Close it and try again."
       : "The microphone is blocked. Allow it for this page in your browser settings, then try again. If you opened this inside another app, open the link in your browser instead.");
   }
+  s.meter = meter(s.stream); watchMic(s);
+  await applyRoute(s);
   busy(false);
-  s.meter = meter(s.stream);
-  s.stream.getAudioTracks()[0].addEventListener("ended", () => S === s && say("Your microphone was disconnected. Hang up and rejoin to fix it."));
   try { history.replaceState(null, "", "#" + pretty(code)); } catch (e) {}
   $("link").textContent = location.href;
   $("home").hidden = true; $("call").hidden = false;
   $("callTitle").focus({ preventScroll: true }); scrollTo(0, 0);
-  setMute(false); say(""); keepAwake(); render();
+  setMute(false); $("speaker").setAttribute("aria-pressed", "false"); say(""); keepAwake(); render();
   openPeer(s);
   s.timer = setInterval(() => { tick(s); if (s.ready && !s.lobby && ![...s.people.values()].some(p => p.host)) sync(s); }, 1000);
 }
@@ -310,6 +311,7 @@ function hangUp() {
   if (s.lobby) { s.lobby.destroy(); s.lobby = null; }
   if (s.stream) s.stream.getTracks().forEach(t => t.stop());
   if (s.meter) s.meter.stop();
+  if (isIPhone) try { navigator.audioSession.type = "auto"; } catch (e) {}
   if (s.wake) s.wake.release().catch(() => {});
   setTimeout(() => {      // short gap lets the goodbye go out
     for (const p of [...s.people.values()]) drop(s, p);
@@ -318,6 +320,62 @@ function hangUp() {
   $("people").textContent = ""; $("clock").hidden = true; $("hear").hidden = true;
   $("call").hidden = true; $("home").hidden = false; landing(); $("start").focus();
 }
+
+/* ---------- Earpiece or loudspeaker ----------
+   Android Chrome lists the phone's sound routes as microphones ("Headset earpiece", "Speakerphone"...)
+   and plays the call through whichever one is open. iPhones use navigator.audioSession instead. */
+const isIPhone = /iPhone/.test(navigator.userAgent) && !!navigator.audioSession;
+function sessionRoute(speaker) { if (isIPhone) try { navigator.audioSession.type = speaker ? "auto" : "play-and-record"; } catch (e) {} }
+function watchMic(s) {
+  s.stream.getAudioTracks()[0].addEventListener("ended", () => S === s && say("Your microphone was disconnected. Hang up and rejoin to fix it."));
+}
+async function applyRoute(s) {
+  if (s.routing) { s.routeAgain = true; return; }
+  s.routing = true;
+  let ok = true;
+  try {
+    sessionRoute(s.speaker);
+    const list = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput" && d.deviceId !== "default");
+    const find = re => list.find(d => re.test(d.label));
+    const ear = find(/earpiece/i), loud = find(/speakerphone/i), headset = find(/wired headset|bluetooth|usb/i);
+    s.android = /Android/i.test(navigator.userAgent) && !!(loud && (ear || headset));
+    $("speaker").hidden = !(isIPhone || s.android);
+    const want = s.android && (s.speaker ? [loud] : [headset, ear]).filter(Boolean);
+    if (want && want.length) {
+      ok = false;
+      for (const d of want) if (S === s && await openMic(s, d.deviceId)) { ok = true; break; }
+    }
+  } catch (e) { ok = false; }
+  s.routing = false;
+  if (S !== s) return false;
+  playAll(s);
+  if (s.routeAgain) { s.routeAgain = false; return applyRoute(s); }
+  return ok;
+}
+async function openMic(s, id) {
+  const old = s.stream.getAudioTracks()[0];
+  if (old && old.readyState === "live" && old.getSettings().deviceId === id) return true;
+  let track;
+  try { track = (await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: id }, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })).getAudioTracks()[0]; }
+  catch (e) { return false; }
+  if (S !== s) { track.stop(); return false; }
+  track.enabled = !s.muted;
+  s.stream.addTrack(track); if (old) s.stream.removeTrack(old);
+  for (const p of s.people.values()) {
+    const pc = p.media && p.media.peerConnection;
+    if (pc) for (const x of pc.getSenders()) if (x.track === old) await x.replaceTrack(track).catch(() => {});
+  }
+  if (old) old.stop();
+  s.meter.stop(); s.meter = meter(new MediaStream([track])); watchMic(s); render();
+  return true;
+}
+async function setSpeaker(on) {
+  const s = S; if (!s) return;
+  s.speaker = on; $("speaker").setAttribute("aria-pressed", on);
+  const ok = await applyRoute(s);
+  if (S === s) say(ok === false ? "Your phone didn't allow the switch. Try again, or use its own sound controls." : on ? "Playing on the loudspeaker." : "Playing through the earpiece. Hold the phone to your ear.");
+}
+if (navigator.mediaDevices) navigator.mediaDevices.addEventListener("devicechange", () => { if (S && S.stream && S.android) applyRoute(S); });
 
 /* ---------- Sound ---------- */
 function meter(stream) {
@@ -425,6 +483,7 @@ $("shuffle").onclick = () => $("name").value = randomName();
 $("start").onclick = () => begin(readCode(location.hash) || newCode());
 $("joinForm").onsubmit = e => { e.preventDefault(); const c = readCode($("code").value); c ? begin(c) : showError("That code doesn't look right. It has 10 letters, like abc-defg-hjk."); };
 $("mute").onclick = () => S && setMute(!S.muted);
+$("speaker").onclick = () => S && setSpeaker(!S.speaker);
 $("leave").onclick = () => { hangUp(); try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {} landing(); };
 $("copy").onclick = async () => {
   try { await navigator.clipboard.writeText(location.href); $("copy").textContent = "Copied"; setTimeout(() => $("copy").textContent = "Copy link", 1800); }
@@ -432,7 +491,7 @@ $("copy").onclick = async () => {
 };
 if (navigator.share) { $("share").hidden = false; $("share").onclick = () => navigator.share({ title: "Join my call", url: location.href }).catch(() => {}); }
 $("hear").onclick = () => { $("hear").hidden = true; playAll(S); };
-$("testSound").onclick = () => { audioCtx.resume(); chime(660); setTimeout(() => chime(880), 350); say("You should hear two beeps. If not, turn up the volume and check your phone or computer isn't sending sound to a headset."); };
+$("testSound").onclick = () => { audioCtx.resume(); chime(660); setTimeout(() => chime(880), 350); say("You should hear two beeps. If not, turn up the volume and check your device isn't sending sound to a headset."); };
 document.addEventListener("click", () => { if (S) { audioCtx.resume(); playAll(S); } });
 addEventListener("hashchange", () => { if (!S) landing(); });
 addEventListener("pagehide", hangUp);
