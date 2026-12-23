@@ -48,6 +48,7 @@ input::placeholder{color:#6d6749}
 .bar{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:22px}
 .bar button{min-height:64px;font-size:19px}
 #mute[aria-pressed=true]{background:var(--ink);color:var(--page)}
+#micHelp{background:var(--paper);border-left:6px solid var(--red);padding:12px 14px;margin:14px 0 0;max-width:none}
 #status{min-height:1.45em;margin:14px 0 0;font-weight:700}
 footer{padding-block:16px calc(18px + env(safe-area-inset-bottom));font-size:15px;color:var(--soft)}
 footer p{margin:0;max-width:62ch}
@@ -72,6 +73,8 @@ footer p{margin:0;max-width:62ch}
     <div class="invite"><code id="link"></code>
       <div class="row"><button id="copy">Copy link</button><button id="share" hidden>Share link</button></div></div>
     <div class="bar"><button id="mute" aria-pressed="false">Mute</button><button class="end" id="leave">Hang up</button></div>
+    <p id="micHelp" hidden>Nothing has come through your microphone yet. Say something. If this stays, check that it isn't switched off or muted, that a headset isn't taking over, and that no other app is using it.</p>
+    <div class="row" style="margin-top:10px"><button id="testSound" style="flex:1">Test my speaker</button></div>
     <button class="go" id="hear" hidden style="margin-top:10px">Tap to hear the call</button>
     <p id="status" role="status"></p>
   </section>
@@ -255,10 +258,10 @@ function useMedia(s, p, c) {
   c.on("stream", st => {
     if (S !== s || p.media !== c || p.stream === st) return;
     p.stream = st;
-    if (!p.audio) { p.audio = new Audio(); p.audio.autoplay = true; p.audio.setAttribute("playsinline", ""); }
-    p.audio.srcObject = st;
-    p.audio.play().catch(e => { if (e.name === "NotAllowedError") $("hear").hidden = false; });
-    if (p.meter) p.meter.stop(); p.meter = meter(st);
+    if (!p.audio) { p.audio = document.createElement("audio"); p.audio.autoplay = true; p.audio.setAttribute("playsinline", ""); document.body.append(p.audio); }
+    p.audio.srcObject = st; p.audio.muted = false; p.audio.volume = 1;
+    playAll(s);
+    p.meter = remoteMeter(c); p.heard = 0; p.onSince = 0;
   });
   const pc = c.peerConnection, check = () => {
     if (S !== s || p.media !== c || !pc) return;
@@ -279,12 +282,13 @@ function drop(s, p) {
   if (p.met && S === s) chime(440);
   const { data, media } = p; p.data = p.media = null;
   if (data) data.close(); if (media) media.close();
-  if (p.audio) p.audio.srcObject = null;
+  if (p.audio) { p.audio.srcObject = null; p.audio.remove(); }
   if (p.meter) p.meter.stop();
   render();
 }
 function tick(s) {
   const now = Date.now();
+  checkSound(s);
   for (const p of [...s.people.values()]) {
     if (p.state === "on") continue;
     if (now - p.since > 40000) {
@@ -324,6 +328,35 @@ function meter(stream) {
     return { read() { an.getByteTimeDomainData(buf); let t = 0; for (const v of buf) t += (v - 128) ** 2; const now = Math.min(1, Math.sqrt(t / buf.length) / 26); return level = Math.max(now, level * .88); }, stop() { src.disconnect(); } };
   } catch (e) { return { read: () => 0, stop() {} }; }
 }
+// Reads the volume of the sound arriving from the other person, without touching playback.
+function remoteMeter(c) {
+  let level = 0;
+  return { read() {
+    let now = 0;
+    try { for (const x of c.peerConnection.getReceivers()) for (const y of x.getSynchronizationSources()) if (performance.timeOrigin + performance.now() - y.timestamp < 1000 || y.timestamp < 1e11) now = Math.max(now, y.audioLevel || 0); } catch (e) {}
+    return level = Math.max(Math.min(1, now * 5), level * .88);
+  }, stop() {} };
+}
+function playAll(s) {
+  for (const p of s.people.values()) if (p.audio && p.audio.srcObject && p.audio.paused)
+    p.audio.play().then(() => { if (S === s && ![...s.people.values()].some(q => q.audio && q.audio.paused)) $("hear").hidden = true; })
+      .catch(e => { if (S === s && e.name === "NotAllowedError") $("hear").hidden = false; });
+}
+// Works out where sound is getting lost and says so.
+function checkSound(s) {
+  const now = Date.now(), t = s.stream.getAudioTracks()[0];
+  if (audioCtx.state !== "running") audioCtx.resume().catch(() => {});
+  if (s.meter.read() > .015) s.spoke = now;
+  s.micSilent = !s.muted && s.since && (t.muted || (audioCtx.state === "running" && !s.spoke && now - Math.max(s.unmuted || 0, s.since) > 8000));
+  $("micHelp").hidden = !s.micSilent;
+  for (const p of s.people.values()) {
+    if (p.state !== "on" || p.muted) { p.onSince = 0; p.quiet = false; continue; }
+    p.onSince = p.onSince || now;
+    if (p.meter && p.meter.read() > .002) p.heard = now;
+    p.quiet = !p.heard && now - p.onSince > 8000;
+  }
+  playAll(s); render();
+}
 function chime(hz) {
   if (!audioCtx) return;
   const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime;
@@ -346,7 +379,7 @@ function render() {
       c.setAttribute("aria-hidden", "true"); li.append(b, c, t); $("people").append(li); rows.set(p.id, r = { li, b, c, t });
     }
     r.p = p; r.b.textContent = p.name || "Someone";
-    r.t.textContent = p.state === "connecting" ? "Connecting…" : p.state === "lost" ? "Reconnecting…" : p.muted ? "Muted" : "On the line";
+    r.t.textContent = p.state === "connecting" ? "Connecting…" : p.state === "lost" ? "Reconnecting…" : p.muted ? "Muted" : p.id === "me" ? (s.micSilent ? "Mic is silent" : "On the line") : p.quiet ? "No sound yet" : "On the line";
   }
   const n = s.people.size;
   $("callTitle").textContent = !s.joined ? "Connecting…" : n ? (n + 1) + " people on the line" : "Send the link. They tap it, you talk.";
@@ -383,7 +416,7 @@ function landing() {
   $("start").textContent = startLabel;
 }
 function setMute(on) {
-  S.muted = on; S.stream.getAudioTracks().forEach(t => t.enabled = !on);
+  S.muted = on; S.unmuted = Date.now(); S.stream.getAudioTracks().forEach(t => t.enabled = !on);
   $("mute").setAttribute("aria-pressed", on); $("mute").textContent = on ? "Unmute" : "Mute";
   tellAll(S); render();
 }
@@ -398,7 +431,9 @@ $("copy").onclick = async () => {
   catch (e) { getSelection().selectAllChildren($("link")); say("Press and hold the link to copy it."); }
 };
 if (navigator.share) { $("share").hidden = false; $("share").onclick = () => navigator.share({ title: "Join my call", url: location.href }).catch(() => {}); }
-$("hear").onclick = () => { $("hear").hidden = true; for (const p of S.people.values()) if (p.audio) p.audio.play().catch(() => {}); };
+$("hear").onclick = () => { $("hear").hidden = true; playAll(S); };
+$("testSound").onclick = () => { audioCtx.resume(); chime(660); setTimeout(() => chime(880), 350); say("You should hear two beeps. If not, turn up the volume and check your phone or computer isn't sending sound to a headset."); };
+document.addEventListener("click", () => { if (S) { audioCtx.resume(); playAll(S); } });
 addEventListener("hashchange", () => { if (!S) landing(); });
 addEventListener("pagehide", hangUp);
 landing();
